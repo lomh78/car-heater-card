@@ -1,6 +1,6 @@
 const DEFAULT_LANGUAGE = 'en';
 
-const CAR_HEATER_CARD_VERSION = '0.6.5-beta5';
+const CAR_HEATER_CARD_VERSION = '0.6.6-beta1';
 console.info(`Car Heater Card ${CAR_HEATER_CARD_VERSION}`);
 
 
@@ -972,7 +972,7 @@ class CarHeaterCard extends HTMLElement {
 
   runtimeHistoryDays() {
     const value = Number(this.config.runtime_history_days ?? 7);
-    return Number.isFinite(value) && value > 0 ? Math.min(31, Math.max(1, value)) : 7;
+    return Number.isFinite(value) && value > 0 ? Math.min(31, Math.max(1, Math.floor(value))) : 7;
   }
 
   async ensureHistory() {
@@ -1527,7 +1527,7 @@ class CarHeaterCard extends HTMLElement {
 
   runtimeHistoryTemplate() {
     const e = this.resolvedEntities;
-    const entity = e.heater_switch || e.status || e.power_sensor || this.config.power_sensor;
+    const entity = e.heater_switch || e.status || this.powerEntity();
     const days = this.runtimeHistoryDays();
     const cache = this.history('runtime', entity, days * 24);
     const end = new Date();
@@ -1547,10 +1547,13 @@ class CarHeaterCard extends HTMLElement {
     const start = new Date(end);
     start.setDate(start.getDate() - days + 1);
     start.setHours(0, 0, 0, 0);
-    const dayMs = 24 * 60 * 60 * 1000;
+    // Use local calendar days, including days with a daylight-saving transition.
     const buckets = Array.from({ length: days }, (_, i) => {
-      const d = new Date(start.getTime() + i * dayMs);
-      return { date: d, minutes: 0 };
+      const date = new Date(start);
+      date.setDate(start.getDate() + i);
+      const next = new Date(date);
+      next.setDate(date.getDate() + 1);
+      return { date, stop: next.getTime(), minutes: 0 };
     });
     const threshold = Number(this.config.power_runtime_threshold ?? 50);
     const isOn = (row) => {
@@ -1558,39 +1561,54 @@ class CarHeaterCard extends HTMLElement {
       if (entity === e.status || entity?.includes('status')) return ['running', 'heating', 'manual', 'start_now'].includes(String(row.state).toLowerCase());
       return Number(row.state) > threshold;
     };
-    const rows = (cache?.rows || []).map((row) => ({ state: row.state, ts: new Date(row.last_changed || row.last_updated).getTime() })).filter((r) => Number.isFinite(r.ts)).sort((a, b) => a.ts - b.ts);
+    const rows = (cache?.rows || []).map((row) => ({
+      state: this.historyRowState(row),
+      ts: this.historyRowTimestamp(row),
+    })).filter((r) => Number.isFinite(r.ts)).sort((a, b) => a.ts - b.ts);
 
+    const ranges = [];
+    const addRange = (a, b) => {
+      a = Math.max(a, start.getTime());
+      b = Math.min(b, end.getTime());
+      if (Number.isFinite(a) && Number.isFinite(b) && b > a) ranges.push({ start: a, stop: b });
+    };
+    // A cached Recorder history only describes time up to its fetch boundary.
+    // The integration's current run (below) supplies the live interval.
+    const recorderEnd = Math.min(end.getTime(), cache?.end ? new Date(cache.end).getTime() : end.getTime());
     for (let i = 0; i < rows.length; i += 1) {
       const r = rows[i];
-      const nextTs = i + 1 < rows.length ? rows[i + 1].ts : end.getTime();
       if (!isOn(r)) continue;
-      let a = Math.max(r.ts, start.getTime());
-      const b = Math.min(nextTs, end.getTime());
-      while (a < b) {
-        const dayIndex = Math.floor((a - start.getTime()) / dayMs);
-        if (dayIndex < 0 || dayIndex >= buckets.length) break;
-        const dayEnd = Math.min(b, start.getTime() + (dayIndex + 1) * dayMs);
-        buckets[dayIndex].minutes += (dayEnd - a) / 60000;
-        a = dayEnd;
-      }
+      const nextTs = i + 1 < rows.length ? rows[i + 1].ts : recorderEnd;
+      addRange(r.ts, Math.min(nextTs, recorderEnd));
     }
-    attributeRanges.forEach((range) => {
-      let a = Math.max(range.start.getTime(), start.getTime());
-      const b = Math.min(range.stop.getTime(), end.getTime());
-      while (a < b) {
-        const dayIndex = Math.floor((a - start.getTime()) / dayMs);
-        if (dayIndex < 0 || dayIndex >= buckets.length) break;
-        const dayEnd = Math.min(b, start.getTime() + (dayIndex + 1) * dayMs);
-        buckets[dayIndex].minutes += (dayEnd - a) / 60000;
-        a = dayEnd;
-      }
+    attributeRanges.forEach((range) => addRange(range.start.getTime(), range.stop.getTime()));
+
+    // Recorder and integration attributes can describe the very same run.
+    // Merge overlapping or touching intervals before counting elapsed time.
+    ranges.sort((a, b) => a.start - b.start || a.stop - b.stop);
+    const merged = [];
+    ranges.forEach((range) => {
+      const last = merged[merged.length - 1];
+      if (last && range.start <= last.stop) last.stop = Math.max(last.stop, range.stop);
+      else merged.push({ ...range });
+    });
+    merged.forEach((range) => {
+      buckets.forEach((bucket) => {
+        const a = Math.max(range.start, bucket.date.getTime());
+        const b = Math.min(range.stop, bucket.stop);
+        if (b > a) bucket.minutes += (b - a) / 60000;
+      });
     });
     const maxMinutes = Math.max(1, ...buckets.map((b) => b.minutes));
     const bars = buckets.map((b) => {
       const height = Math.max(2, Math.round((b.minutes / maxMinutes) * 42));
       const label = b.date.toLocaleDateString(this.lang === 'sv' ? 'sv-SE' : 'en-US', { weekday: 'short' });
-      const time = b.minutes >= 60 ? `${Math.floor(b.minutes / 60)}h ${Math.round(b.minutes % 60)}m` : `${Math.round(b.minutes)}m`;
-      return `<div class="runtime-day" title="${time}"><div class="runtime-bar" style="height:${height}px"></div><span>${label}</span></div>`;
+      const minutes = Math.round(b.minutes);
+      const hours = Math.floor(minutes / 60);
+      const remainder = minutes % 60;
+      const time = hours ? `${hours}h ${remainder}m` : `${remainder}m`;
+      const duration = `${hours}:${String(remainder).padStart(2, '0')}`;
+      return `<div class="runtime-day" title="${time}"><span class="runtime-duration">${minutes > 0 ? duration : ''}</span><div class="runtime-bar" style="height:${height}px"></div><span>${label}</span></div>`;
     }).join('');
     return `<div class="runtime-history"><div class="label">${this.t('runtime_history')}</div><div class="runtime-bars">${bars}</div></div>`;
   }
@@ -1744,8 +1762,9 @@ class CarHeaterCard extends HTMLElement {
           .curve-axis { fill:var(--secondary-text-color); font-size:9px; font-weight:700; dominant-baseline:middle; }
           .curve-current-line { stroke:var(--primary-text-color); stroke-width:1.2; stroke-dasharray:3 4; opacity:.7; vector-effect:non-scaling-stroke; }
           .runtime-history { margin-top:10px; }
-          .runtime-bars { height:62px; display:flex; align-items:end; gap:7px; padding:8px 2px 0; }
-          .runtime-day { flex:1; min-width:0; display:flex; flex-direction:column; align-items:center; gap:4px; color:var(--secondary-text-color); font-size:10px; }
+          .runtime-bars { min-height:82px; display:flex; align-items:flex-end; gap:4px; padding:8px 2px 0; overflow-x:auto; }
+          .runtime-day { flex:1 0 30px; min-width:30px; display:flex; flex-direction:column; align-items:center; gap:4px; color:var(--secondary-text-color); font-size:10px; line-height:13px; white-space:nowrap; }
+          .runtime-duration { min-height:13px; color:var(--primary-text-color); font-weight:600; font-variant-numeric:tabular-nums; }
           .runtime-bar { width:100%; max-width:22px; border-radius:6px 6px 2px 2px; background:var(--primary-color); min-height:2px; }
           .empty { color:var(--secondary-text-color); font-size:12px; padding:8px 0; }
           .main { display:grid; grid-template-columns:80px 1fr; gap:10px; margin-bottom:12px; }
